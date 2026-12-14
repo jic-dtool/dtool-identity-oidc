@@ -1,0 +1,57 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dtool-identity-oidc"
+description = "Verify the confirmed creator identity (e.g. ORCID) of dtool datasets"
+readme = "README.rst"
+license = {text = "MIT"}
+authors = [
+    {name = "Lars Pastewka", email = "lars.pastewka@imtek.uni-freiburg.de"},
+]
+dynamic = ["version"]
+requires-python = ">=3.10"
+dependencies = [
+    "click",
+    # Needs dtoolcore.identity, which is newer than dtoolcore 3.20.0; pin
+    # the release that has it once it is out.
+    "dtoolcore",
+    "PyJWT[crypto]>=2.8",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest",
+    "pytest-cov",
+]
+
+[project.urls]
+Repository = "https://github.com/jic-dtool/dtool-identity-oidc"
+
+[project.entry-points."dtool.identity_verifiers"]
+oidc = "dtool_identity_oidc:OIDCVerifier"
+
+[project.entry-points."dtool.cli"]
+identity = "dtool_identity_oidc.cli:identity"
+
+[tool.hatch.version]
+source = "vcs"
+raw-options = { version_scheme = "guess-next-dev", local_scheme = "no-local-version", fallback_version = "0.1.0" }
+
+[tool.hatch.build.hooks.vcs]
+version-file = "dtool_identity_oidc/version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["dtool_identity_oidc"]
+
+[tool.hatch.build.targets.sdist]
+exclude = [".github"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--cov=dtool_identity_oidc --cov-report=term-missing"
+
+[tool.coverage.run]
+source = ["dtool_identity_oidc"]
+omit = ["dtool_identity_oidc/version.py"]  # generated at build time

@@ -1,0 +1,8 @@
+*.pyc
+__pycache__/
+*.egg-info/
+.coverage
+.pytest_cache/
+build/
+dist/
+dtool_identity_oidc/version.py
