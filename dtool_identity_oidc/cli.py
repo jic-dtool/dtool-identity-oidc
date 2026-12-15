@@ -1,4 +1,4 @@
-"""``dtool identity`` commands: the identity of the creator of a dataset.
+"""``dtool identity`` commands: who created and who signed a dataset.
 
 Registered with the dtool command line interface via the ``dtool.cli``
 entry point.
@@ -13,17 +13,13 @@ import webbrowser
 
 import click
 import dtoolcore
-from dtoolcore.identity import (
-    IdentityVerificationError,
-    has_claim,
-    has_confirmation,
-)
+from dtoolcore.signature import SignatureVerificationError
 
 ORCID_ISSUER = "https://orcid.org"
 _ORCID_ID = re.compile(r"^(\d{4}-){3}\d{3}[\dX]$")
 
-CONFIRMATION_TIMEOUT = 300
-CONFIRMATION_POLL_INTERVAL = 2
+SIGNING_TIMEOUT = 300
+SIGNING_POLL_INTERVAL = 2
 
 
 def orcid_checksum_is_valid(orcid_id):
@@ -76,51 +72,73 @@ def _load(uri):
         raise click.UsageError("Not a dataset: {}".format(uri))
 
 
+def _load_frozen(uri):
+    dataset = _load(uri)
+    if not isinstance(dataset, dtoolcore.DataSet):
+        raise click.ClickException(
+            "The dataset has not been frozen: only frozen datasets are "
+            "signed")
+    return dataset
+
+
 def _when(timestamp):
     return datetime.datetime.fromtimestamp(
         float(timestamp), datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
-def _describe(admin_metadata):
-    """Return the lines describing the creator identity."""
-    if not has_claim(admin_metadata):
-        return ["No creator identity (creator_username: {})".format(
-            admin_metadata.get("creator_username"))]
-    lines = [
-        "Creator:   {} ({})".format(
-            admin_metadata["creator_id"], admin_metadata["creator_scheme"]),
-        "Set:       {}".format(_when(admin_metadata["creator_set_at"])),
+def _describe_creator(admin_metadata):
+    """Return the line describing the creator the dataset names."""
+    if admin_metadata.get("creator_id") is None:
+        return "Creator:   none named (creator_username: {})".format(
+            admin_metadata.get("creator_username"))
+    return "Creator:   {} ({})".format(
+        admin_metadata["creator_id"], admin_metadata.get("creator_scheme"))
+
+
+def _describe_signature(record):
+    """Return the line describing a signature as it is stored."""
+    statement = record.get("statement", {})
+    return "Signature: {} as {}, issued by {}".format(
+        statement.get("subject"), statement.get("role"),
+        record.get("issuer"))
+
+
+def _signatures(dataset):
+    return [
+        (name, dataset.get_signature(name))
+        for name in dataset.list_signature_names()
     ]
-    if has_confirmation(admin_metadata):
-        lines.append("Confirmed: {} by {}".format(
-            _when(admin_metadata["creator_confirmed_at"]),
-            admin_metadata["creator_confirmation_issuer"]))
-    else:
-        lines.append("Confirmed: no, this is a claim")
-    return lines
 
 
 @click.group()
 def identity():
-    """Identity of the creator of a dataset."""
+    """Who created a dataset, and who signed it."""
 
 
 @identity.command()
 @click.argument("uri")
 @click.option("--json", "as_json", is_flag=True,
-              help="Print the creator keys of the administrative metadata.")
+              help="Print the named creator and the signature records.")
 def show(uri, as_json):
-    """Show who created the dataset at URI.
+    """Show the creator and the signatures of the dataset at URI.
 
-    A confirmed identity is shown as stored; use 'dtool identity verify' to
-    check the signature of the confirmation.
+    Signatures are shown as stored; use 'dtool identity verify' to check
+    them.
     """
     dataset = _load(uri)
+    signatures = []
+    if isinstance(dataset, dtoolcore.DataSet):
+        signatures = _signatures(dataset)
     if as_json:
-        click.echo(json.dumps(dataset.creator, indent=2))
+        click.echo(json.dumps(
+            {"creator": dataset.creator, "signatures": dict(signatures)},
+            indent=2))
         return
-    for line in _describe(dataset.admin_metadata):
-        click.echo(line)
+    click.echo(_describe_creator(dataset.admin_metadata))
+    for _, record in signatures:
+        click.echo(_describe_signature(record))
+    if not signatures:
+        click.echo("Signature: none")
 
 
 @identity.command(name="set")
@@ -128,24 +146,22 @@ def show(uri, as_json):
 @click.argument("identifier")
 @click.option("--scheme",
               help="Kind of identity; not needed for an ORCID iD.")
-@click.option("--replace-confirmed", is_flag=True,
-              help="Replace an identity that has been confirmed.")
-def set_identity(uri, identifier, scheme, replace_confirmed):
-    """Set IDENTIFIER, e.g. an ORCID iD, as the creator of the dataset at URI.
+def set_identity(uri, identifier, scheme):
+    """Name IDENTIFIER, e.g. an ORCID iD, as creator of the dataset at URI.
 
-    This is a claim; it works on frozen datasets, e.g. to add the identity
-    to older datasets. 'dtool identity confirm' turns it into a confirmed
-    identity.
+    This is done while building a dataset: the creator is frozen with it
+    and cannot be changed afterwards. Naming a creator is a claim; the
+    creator backs it by signing the frozen dataset ('dtool identity sign').
     """
     scheme, identifier = normalise_identity(identifier, scheme)
     dataset = _load(uri)
-    try:
-        dataset.put_creator(
-            scheme, identifier, replace_confirmed=replace_confirmed)
-    except dtoolcore.DtoolCoreValueError as e:
+    if not isinstance(dataset, dtoolcore.ProtoDataSet):
         raise click.ClickException(
-            "{}. Use --replace-confirmed to replace it.".format(e)
-            if has_confirmation(dataset.admin_metadata) else str(e))
+            "The dataset has been frozen: its creator can no longer be "
+            "named. Anyone can sign it with their identity "
+            "('dtool identity sign').")
+    try:
+        dataset.put_creator(scheme, identifier)
     except Exception as e:  # storage brokers raise their own errors
         raise click.ClickException(str(e))
     click.echo("Creator of {} set to {}".format(dataset.name, identifier))
@@ -154,31 +170,46 @@ def set_identity(uri, identifier, scheme, replace_confirmed):
 @identity.command()
 @click.argument("uri")
 @click.option("--keys", "keys_file", type=click.Path(exists=True),
-              help="JSON Web Key Set with the public keys of the issuer, "
+              help="JSON Web Key Set with the public keys of the issuers, "
                    "instead of fetching them.")
 def verify(uri, keys_file):
-    """Verify the confirmation of the creator of the dataset at URI.
+    """Verify the signatures of the dataset at URI.
 
-    Checks the signature of the confirmation with the public key of its
-    issuer, and that it was issued for the identity and for this dataset
-    and its content.
+    Checks each signature with the public key of its issuer, and that it
+    was issued for the signer and for this dataset and its content. Fails
+    if the dataset has no valid signature.
     """
-    dataset = _load(uri)
-    if not isinstance(dataset, dtoolcore.DataSet):
-        raise click.ClickException("The dataset has not been frozen")
+    dataset = _load_frozen(uri)
     keys = None
     if keys_file:
         with open(keys_file) as fh:
             keys = json.load(fh)
-    for line in _describe(dataset.admin_metadata):
-        click.echo(line)
-    try:
-        claims = dataset.verify_creator(keys=keys)
-    except IdentityVerificationError as e:
-        click.secho("Not verified: {}".format(e), fg="red", err=True)
+
+    click.echo(_describe_creator(dataset.admin_metadata))
+    creator_id = dataset.creator.get("creator_id")
+    valid = []
+    for name, record in _signatures(dataset):
+        click.echo(_describe_signature(record))
+        try:
+            verified = dataset.verify_signature(name, keys=keys)
+        except SignatureVerificationError as e:
+            click.secho("  Not verified: {}".format(e), fg="red", err=True)
+            continue
+        valid.append(verified)
+        click.secho("  Verified: signed {}; signature of {} is valid for "
+                    "this dataset".format(
+                        _when(verified["signed_at"]), verified["issuer"]),
+                    fg="green")
+        if verified["readme_changed"]:
+            click.echo("  The README has changed since it was signed.")
+
+    if not valid:
+        click.secho("The dataset has no valid signature", fg="red", err=True)
         sys.exit(1)
-    click.secho("Verified:  signature of {} is valid for this dataset".format(
-        claims["iss"]), fg="green")
+    if creator_id is not None and not any(
+            v["subject"] == creator_id and v["role"] == "creator"
+            for v in valid):
+        click.echo("The creator the dataset names has not signed it.")
 
 
 @identity.command()
@@ -188,49 +219,57 @@ def verify(uri, keys_file):
                    "the identity provider for a signature.")
 @click.option("--no-browser", is_flag=True,
               help="Do not open a web browser.")
-def confirm(uri, server_signed, no_browser):
-    """Confirm that you are the creator of the dataset at URI.
+def sign(uri, server_signed, no_browser):
+    """Sign the dataset at URI as its creator.
 
-    Needs a dserver you are logged in to: use a dserver:// URI. With an
-    identity provider that signs tokens (e.g. ORCID) you confirm in a web
-    browser, and the provider's signature is stored in the dataset.
-    Otherwise, or with --server-signed, the dserver signs.
+    Needs a dserver you are logged in to: use a dserver:// URI. You sign
+    with the identity you logged in with. With an identity provider that
+    signs tokens (e.g. ORCID) you sign in a web browser, and the provider's
+    signature is added to the dataset. Otherwise, or with --server-signed,
+    the dserver signs that you did. Signing adds a signature to the
+    dataset and changes nothing else.
     """
-    dataset = _load(uri)
-    if not isinstance(dataset, dtoolcore.DataSet):
-        raise click.ClickException("The dataset has not been frozen")
-    request = getattr(
-        dataset._storage_broker, "request_creator_confirmation", None)
+    dataset = _load_frozen(uri)
+    request = getattr(dataset._storage_broker, "request_signature", None)
     if request is None:
         raise click.ClickException(
-            "Confirming an identity needs a dserver the dataset is "
-            "registered with: use its dserver:// URI")
+            "Signing needs a dserver the dataset is registered with: use "
+            "its dserver:// URI")
+    before = set(dataset.list_signature_names())
 
     try:
         answer = request(method="server" if server_signed else None)
     except Exception as e:
         raise click.ClickException(str(e))
 
-    url = answer.get("confirmation_url")
+    def new_signatures():
+        current = dtoolcore.DataSet.from_uri(uri)
+        return [
+            current.get_signature(name)
+            for name in current.list_signature_names() if name not in before
+        ]
+
+    url = answer.get("signing_url")
     if url:
-        click.echo("Confirm in a web browser: {}".format(url))
+        click.echo("Sign in a web browser: {}".format(url))
         if not no_browser:
             webbrowser.open(url)
-        deadline = time.time() + CONFIRMATION_TIMEOUT
-        creator = {}
-        while time.time() < deadline:
-            time.sleep(CONFIRMATION_POLL_INTERVAL)
-            creator = dtoolcore.DataSet.from_uri(uri).creator
-            if has_confirmation(creator):
-                break
-        else:
+        deadline = time.time() + SIGNING_TIMEOUT
+        added = []
+        while not added and time.time() < deadline:
+            time.sleep(SIGNING_POLL_INTERVAL)
+            added = new_signatures()
+        if not added:
             raise click.ClickException(
-                "The identity has not been confirmed within {} "
-                "minutes".format(CONFIRMATION_TIMEOUT // 60))
+                "The dataset has not been signed within {} minutes".format(
+                    SIGNING_TIMEOUT // 60))
     else:
-        creator = dtoolcore.DataSet.from_uri(uri).creator
+        added = [answer["signature"]] if answer.get("signature") \
+            else new_signatures()
 
-    if not has_confirmation(creator):
-        raise click.ClickException("The identity has not been confirmed")
-    click.echo("Creator {} confirmed by {}".format(
-        creator["creator_id"], creator["creator_confirmation_issuer"]))
+    if not added:
+        raise click.ClickException("The dataset has not been signed")
+    for record in added:
+        click.echo("Signed by {} as {}, issued by {}".format(
+            record["statement"]["subject"], record["statement"]["role"],
+            record["issuer"]))

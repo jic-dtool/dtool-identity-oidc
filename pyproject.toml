@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dtool-identity-oidc"
-description = "Verify the confirmed creator identity (e.g. ORCID) of dtool datasets"
+description = "Verify signatures of dtool datasets by identities such as ORCID iDs"
 readme = "README.rst"
 license = {text = "MIT"}
 authors = [
@@ -14,7 +14,7 @@ dynamic = ["version"]
 requires-python = ">=3.10"
 dependencies = [
     "click",
-    # Needs dtoolcore.identity, which is newer than dtoolcore 3.20.0; pin
+    # Needs dtoolcore.signature, which is newer than dtoolcore 3.20.0; pin
     # the release that has it once it is out.
     "dtoolcore",
     "PyJWT[crypto]>=2.8",
@@ -29,7 +29,7 @@ test = [
 [project.urls]
 Repository = "https://github.com/jic-dtool/dtool-identity-oidc"
 
-[project.entry-points."dtool.identity_verifiers"]
+[project.entry-points."dtool.signature_verifiers"]
 oidc = "dtool_identity_oidc:OIDCVerifier"
 
 [project.entry-points."dtool.cli"]

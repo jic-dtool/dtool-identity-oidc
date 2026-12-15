@@ -1,4 +1,4 @@
-"""Verification of confirmation tokens."""
+"""Verification of the tokens of signatures."""
 
 import base64
 import json
@@ -12,7 +12,7 @@ from dtool_identity_oidc import (
     KeyLookupError,
     TokenVerificationError,
     public_jwk,
-    sign_confirmation,
+    sign_token,
     verify_token,
 )
 
@@ -138,8 +138,8 @@ def test_token_must_say_when_and_by_whom(provider_key):
         verify_token(token, keys=_jwks(provider_key))
 
 
-def test_server_signed_confirmation(provider_key):
-    token = sign_confirmation(
+def test_server_signed_token(provider_key):
+    token = sign_token(
         provider_key, SERVER + "/", CREATOR_ID, NONCE, issued_at=1765486400,
         claims={"scheme": "orcid"})
     claims = verify_token(
@@ -153,7 +153,7 @@ def test_server_signed_confirmation(provider_key):
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption()).decode()
     assert verify_token(
-        sign_confirmation(pem, SERVER, CREATOR_ID, NONCE),
+        sign_token(pem, SERVER, CREATOR_ID, NONCE),
         nonce=NONCE, keys=_jwks(provider_key))
 
 
@@ -218,7 +218,7 @@ def test_keys_of_a_dserver(provider_key, monkeypatch):
         raise KeyLookupError(url)
 
     monkeypatch.setattr(dtool_identity_oidc, "_get_json", get_json)
-    token = sign_confirmation(provider_key, SERVER, CREATOR_ID, NONCE)
+    token = sign_token(provider_key, SERVER, CREATOR_ID, NONCE)
     assert verify_token(token, nonce=NONCE, expected_id=CREATOR_ID)
 
 
@@ -268,20 +268,57 @@ def test_keys_are_only_fetched_over_https(monkeypatch):
         dtool_identity_oidc._get_json("file:///etc/passwd")
 
 
-def test_dataset_verify_creator(dataset, provider_key):
+def test_dataset_verify_signature(dataset, provider_key):
     """The plugin is found by dtoolcore through its entry point."""
-    from dtoolcore.identity import IdentityVerificationError
+    from dtoolcore.signature import (
+        SignatureVerificationError,
+        statement_nonce,
+    )
 
-    dataset.put_creator("orcid", CREATOR_ID)
-    token = orcid_token(provider_key, dataset.creator_confirmation_nonce())
-    dataset.put_creator_confirmation(ORCID_ISSUER, token, 1765486400)
+    statement = dataset.signature_statement("orcid", CREATOR_ID)
+    token = orcid_token(provider_key, statement_nonce(statement))
+    name = dataset.put_signature(statement, ORCID_ISSUER, token)
 
-    claims = dataset.verify_creator(keys=_jwks(provider_key))
-    assert claims["sub"] == ORCID_ID
+    verified = dataset.verify_signature(name, keys=_jwks(provider_key))
+    assert verified["subject"] == CREATOR_ID
+    assert verified["issuer"] == ORCID_ISSUER
+    assert verified["signed_at"] == 1765486400.0
+    assert verified["claims"]["sub"] == ORCID_ID
 
-    # The same token in another dataset proves nothing.
-    with pytest.raises(IdentityVerificationError):
-        dataset.verify_creator(keys={"keys": []})
-    dataset._admin_metadata["uuid"] = "00000000-0000-0000-0000-000000000000"
-    with pytest.raises(IdentityVerificationError, match="nonce"):
-        dataset.verify_creator(keys=_jwks(provider_key))
+    # The README may change; the signature stays valid.
+    dataset.put_readme("---\nproject: test\nschema: 2\n")
+    verified = dataset.verify_signature(name, keys=_jwks(provider_key))
+    assert verified["readme_changed"] is True
+
+    with pytest.raises(SignatureVerificationError):
+        dataset.verify_signature(name, keys={"keys": []})
+
+    # The same token under another statement proves nothing.
+    from dtoolcore.storagebroker import DiskStorageBroker
+    other = dataset.signature_statement(
+        "orcid", "https://orcid.org/0000-0001-5109-3700")
+    DiskStorageBroker(dataset.uri).put_signature(
+        "forged", {"statement": other, "issuer": ORCID_ISSUER,
+                   "token": token})
+    with pytest.raises(SignatureVerificationError, match="nonce"):
+        dataset.verify_signature("forged", keys=_jwks(provider_key))
+
+
+def test_signed_dataset(dataset, provider_key, monkeypatch):
+    import dtoolcore
+    from dtoolcore.signature import statement_nonce
+
+    monkeypatch.setattr(
+        dtool_identity_oidc, "fetch_keys",
+        lambda issuer, use_cache=True: _jwks(provider_key))
+
+    with pytest.raises(dtoolcore.DtoolCoreUnsignedDataSetError):
+        dtoolcore.SignedDataSet.from_uri(dataset.uri)
+
+    statement = dataset.signature_statement("orcid", CREATOR_ID)
+    dataset.put_signature(
+        statement, ORCID_ISSUER,
+        orcid_token(provider_key, statement_nonce(statement)))
+
+    signed = dtoolcore.SignedDataSet.from_uri(dataset.uri)
+    assert signed.signers == [CREATOR_ID]
