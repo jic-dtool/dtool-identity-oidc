@@ -1,15 +1,16 @@
-"""Verify the confirmation of the creator identity of dtool datasets.
+"""Verify the signatures of dtool datasets.
 
-A dtool dataset can name its creator (see :mod:`dtoolcore.identity`) and
-carry a confirmation: a JSON Web Signature in which an issuer states that
-the holder of the identity confirmed being the creator of the dataset. The
-issuer is an OpenID Connect identity provider (ORCID issues such tokens at
-login) or a dserver vouching for one of its logins.
+Someone who proved who they are can vouch for a frozen dtool dataset, e.g.
+state to be its creator (see :mod:`dtoolcore.signature`). Such a signature
+holds a token: a JSON Web Signature in which an issuer states that the
+holder of an identity signed a statement about the dataset. The issuer is an
+OpenID Connect identity provider (ORCID issues such tokens at login) or a
+dserver vouching for one of its logins.
 
 This package holds the cryptography dtoolcore does without. It registers
-:class:`OIDCVerifier` in the ``dtool.identity_verifiers`` entry point group,
-which :func:`dtoolcore.identity.verify_creator` uses, and has the helpers a
-server needs to issue confirmations of its own (:func:`sign_confirmation`,
+:class:`OIDCVerifier` in the ``dtool.signature_verifiers`` entry point group,
+which :func:`dtoolcore.signature.verify_signature` uses, and has the helpers
+a server needs to issue signatures of its own (:func:`sign_token`,
 :func:`public_jwk`).
 """
 
@@ -26,7 +27,7 @@ from urllib.parse import urlsplit
 
 import jwt
 from cryptography.hazmat.primitives import serialization
-from dtoolcore.identity import IdentityVerificationError, subject_matches
+from dtoolcore.signature import SignatureVerificationError, subject_matches
 from dtoolcore.utils import get_config_value
 
 try:
@@ -59,8 +60,8 @@ _MAX_RESPONSE_BYTES = 1024 * 1024
 _key_cache = {}
 
 
-class TokenVerificationError(IdentityVerificationError):
-    """The confirmation token is not valid."""
+class TokenVerificationError(SignatureVerificationError):
+    """The token of a signature is not valid."""
 
 
 class KeyLookupError(TokenVerificationError):
@@ -91,10 +92,10 @@ def unverified_token(token):
         claims = json.loads(_b64url_decode(payload))
     except (ValueError, AttributeError, TypeError) as e:
         raise TokenVerificationError(
-            "The confirmation token is not a JSON Web Signature: {}".format(e))
+            "The token is not a JSON Web Signature: {}".format(e))
     if not isinstance(header, dict) or not isinstance(claims, dict):
         raise TokenVerificationError(
-            "The confirmation token is not a JSON Web Signature")
+            "The token is not a JSON Web Signature")
     return header, claims
 
 
@@ -137,16 +138,16 @@ def _candidate_keys(jwks, kid, issuer):
 
 def verify_token(token, nonce=None, expected_id=None, issuer=None,
                  keys=None):
-    """Verify a confirmation token and return its claims.
+    """Verify the token of a signature and return its claims.
 
     Checks that the token is signed by its issuer, was issued for the
     expected identity and carries the nonce. The expiry of the token is not
-    checked: the confirmation states what was true when it was issued, and
-    is read long after.
+    checked: the signature states what was true when it was issued, and is
+    read long after.
 
     :param token: compact JSON Web Signature
     :param nonce: nonce the token must carry, see
-                  :func:`dtoolcore.identity.confirmation_nonce`
+                  :func:`dtoolcore.signature.statement_nonce`
     :param expected_id: identity the token must have been issued for; its
                         subject is the identity or the part of it after
                         ``<issuer>/``
@@ -164,16 +165,16 @@ def verify_token(token, nonce=None, expected_id=None, issuer=None,
     algorithm = header.get("alg")
     if algorithm not in ALGORITHMS:
         raise TokenVerificationError(
-            "The confirmation token uses the signature algorithm {!r}, "
-            "which is not accepted".format(algorithm))
+            "The token uses the signature algorithm {!r}, which is not "
+            "accepted".format(algorithm))
 
     token_issuer = _normalise_issuer(unverified.get("iss"))
     if not isinstance(token_issuer, str) or not token_issuer:
         raise TokenVerificationError(
-            "The confirmation token does not name its issuer")
+            "The token does not name its issuer")
     if issuer is not None and _normalise_issuer(issuer) != token_issuer:
         raise TokenVerificationError(
-            "The confirmation token was issued by {}, not by {}".format(
+            "The token was issued by {}, not by {}".format(
                 token_issuer, _normalise_issuer(issuer)))
 
     kid = header.get("kid")
@@ -183,7 +184,7 @@ def verify_token(token, nonce=None, expected_id=None, issuer=None,
         candidates = _lookup_keys(token_issuer, kid)
     if not candidates:
         raise KeyLookupError(
-            "No public key of {} to verify the confirmation token with "
+            "No public key of {} to verify the token with "
             "(key id {!r})".format(token_issuer, kid))
 
     claims = None
@@ -207,27 +208,27 @@ def verify_token(token, nonce=None, expected_id=None, issuer=None,
             break
         except jwt.MissingRequiredClaimError as e:
             raise TokenVerificationError(
-                "The confirmation token is incomplete: {}".format(e))
+                "The token is incomplete: {}".format(e))
         except (jwt.PyJWTError, ValueError, TypeError) as e:
             logger.debug("Key %s does not verify the token: %s",
                          jwk.get("kid"), e)
     if claims is None:
         raise TokenVerificationError(
-            "The signature of the confirmation token is not valid")
+            "The signature of the token is not valid")
 
     if not isinstance(claims.get("iat"), (int, float)):
         raise TokenVerificationError(
-            "The confirmation token does not say when it was issued")
+            "The token does not say when it was issued")
 
     if nonce is not None and claims.get("nonce") != nonce:
         raise TokenVerificationError(
-            "The confirmation token was not issued for this dataset: "
-            "the nonce does not match")
+            "The token was not issued for this statement about the "
+            "dataset: the nonce does not match")
 
     if expected_id is not None and not subject_matches(
             expected_id, token_issuer, claims.get("sub")):
         raise TokenVerificationError(
-            "The confirmation token was issued for {}, not for {}".format(
+            "The token was issued for {}, not for {}".format(
                 claims.get("sub"), expected_id))
 
     return claims
@@ -403,21 +404,21 @@ def _algorithm_of(key):
 # Issuing (for servers)
 # --------------------------------------------------------------------------
 
-def sign_confirmation(private_key, issuer, subject, nonce, issued_at=None,
-                      claims=None):
-    """Return a confirmation token signed with the key of a server.
+def sign_token(private_key, issuer, subject, nonce, issued_at=None,
+               claims=None):
+    """Return the token of a signature, signed with the key of a server.
 
     A server uses this to vouch for a login: it states that the subject,
-    authenticated at the server, confirmed being the creator of the dataset
-    the nonce stands for.
+    authenticated at the server, signed the statement the nonce stands
+    for.
 
     :param private_key: private key object or PEM
     :param issuer: address of the server; its public key must be published
                    at ``<issuer>/identity/keys``
-    :param subject: the confirmed identity (``creator_id`` of the dataset)
-    :param nonce: :func:`dtoolcore.identity.confirmation_nonce` of the
-                  dataset
-    :param issued_at: time of the confirmation as a timestamp (default: now)
+    :param subject: identity of the signer (``subject`` of the statement)
+    :param nonce: :func:`dtoolcore.signature.statement_nonce` of the
+                  statement
+    :param issued_at: time of signing as a timestamp (default: now)
     :param claims: further claims, e.g. how the subject authenticated
     """
     if isinstance(private_key, (str, bytes)):
@@ -443,8 +444,8 @@ def sign_confirmation(private_key, issuer, subject, nonce, issued_at=None,
 # --------------------------------------------------------------------------
 
 class OIDCVerifier:
-    """Verifier of confirmations signed by an OpenID Connect provider or a
-    dserver; registered in the ``dtool.identity_verifiers`` entry point
+    """Verifier of signatures issued by an OpenID Connect provider or a
+    dserver; registered in the ``dtool.signature_verifiers`` entry point
     group."""
 
     def handles(self, issuer):

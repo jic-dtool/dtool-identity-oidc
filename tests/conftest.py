@@ -33,8 +33,8 @@ def no_network(monkeypatch):
 
 
 @pytest.fixture
-def dataset(tmp_path):
-    """A frozen dataset on disk with one item."""
+def proto_dataset(tmp_path):
+    """A proto dataset on disk with one item."""
     import dtoolcore
 
     item = tmp_path / "item.txt"
@@ -43,6 +43,25 @@ def dataset(tmp_path):
     base.mkdir()
     proto_dataset = dtoolcore.generate_proto_dataset(
         admin_metadata=dtoolcore.generate_admin_metadata("test_dataset"),
+        base_uri=dtoolcore.utils.sanitise_uri(str(base)),
+    )
+    proto_dataset.create()
+    proto_dataset.put_item(str(item), "item.txt")
+    proto_dataset.put_readme("---\nproject: test\n")
+    return proto_dataset
+
+
+@pytest.fixture
+def dataset(tmp_path):
+    """A frozen dataset on disk with one item."""
+    import dtoolcore
+
+    item = tmp_path / "frozen-item.txt"
+    item.write_text("content")
+    base = tmp_path / "frozen-datasets"
+    base.mkdir()
+    proto_dataset = dtoolcore.generate_proto_dataset(
+        admin_metadata=dtoolcore.generate_admin_metadata("frozen_dataset"),
         base_uri=dtoolcore.utils.sanitise_uri(str(base)),
     )
     proto_dataset.create()
